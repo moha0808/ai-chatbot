@@ -1,15 +1,17 @@
-from fastapi import FastAPI, HTTPException, Form, UploadFile, File
+from fastapi import FastAPI, HTTPException, Form, UploadFile, File, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from models import ChatRequest, ChatSession, ChatMessage
-from database import chat_collection
+from fastapi.security import OAuth2PasswordRequestForm
+from models import ChatRequest, ChatSession, ChatMessage, UserCreate, UserResponse, Token
+from database import chat_collection, user_collection
 from llm import generate_chat_response
 from bson import ObjectId
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 import io
 import PyPDF2
+from auth import get_password_hash, verify_password, create_access_token, get_current_user, ACCESS_TOKEN_EXPIRE_MINUTES
 
 app = FastAPI(title="AI Chatbot API")
 
@@ -27,23 +29,54 @@ def session_helper(session) -> dict:
     del session["_id"]
     return session
 
+@app.post("/api/auth/signup", response_model=UserResponse)
+async def signup(user: UserCreate):
+    existing_user = await user_collection.find_one({"email": user.email})
+    if existing_user:
+        raise HTTPException(status_code=400, detail="Email already registered")
+    
+    user_dict = user.model_dump() if hasattr(user, "model_dump") else user.dict()
+    user_dict["hashed_password"] = get_password_hash(user_dict.pop("password"))
+    user_dict["created_at"] = datetime.utcnow()
+    
+    result = await user_collection.insert_one(user_dict)
+    new_user = await user_collection.find_one({"_id": result.inserted_id})
+    new_user["id"] = str(new_user["_id"])
+    return new_user
+
+@app.post("/api/auth/login", response_model=Token)
+async def login(form_data: OAuth2PasswordRequestForm = Depends()):
+    user = await user_collection.find_one({"email": form_data.username})
+    if not user or not verify_password(form_data.password, user["hashed_password"]):
+        raise HTTPException(status_code=401, detail="Incorrect email or password")
+    
+    access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    access_token = create_access_token(
+        data={"sub": str(user["_id"])}, expires_delta=access_token_expires
+    )
+    return {"access_token": access_token, "token_type": "bearer"}
+
+@app.get("/api/auth/me", response_model=UserResponse)
+async def read_users_me(current_user: dict = Depends(get_current_user)):
+    return current_user
+
 @app.get("/api/sessions")
-async def get_sessions():
+async def get_sessions(current_user: dict = Depends(get_current_user)):
     sessions = []
-    async for session in chat_collection.find().sort("updated_at", -1):
+    async for session in chat_collection.find({"user_id": current_user["id"]}).sort("updated_at", -1):
         sessions.append(session_helper(session))
     return sessions
 
 @app.get("/api/sessions/{session_id}")
-async def get_session(session_id: str):
-    session = await chat_collection.find_one({"_id": ObjectId(session_id)})
+async def get_session(session_id: str, current_user: dict = Depends(get_current_user)):
+    session = await chat_collection.find_one({"_id": ObjectId(session_id), "user_id": current_user["id"]})
     if session:
         return session_helper(session)
     raise HTTPException(status_code=404, detail="Session not found")
 
 @app.delete("/api/sessions/{session_id}")
-async def delete_session(session_id: str):
-    result = await chat_collection.delete_one({"_id": ObjectId(session_id)})
+async def delete_session(session_id: str, current_user: dict = Depends(get_current_user)):
+    result = await chat_collection.delete_one({"_id": ObjectId(session_id), "user_id": current_user["id"]})
     if result.deleted_count == 1:
         return {"status": "success"}
     raise HTTPException(status_code=404, detail="Session not found")
@@ -54,7 +87,8 @@ async def chat_endpoint(
     session_id: Optional[str] = Form(None),
     message: str = Form(...),
     model: str = Form("llama3"),
-    file: Optional[UploadFile] = File(None)
+    file: Optional[UploadFile] = File(None),
+    current_user: dict = Depends(get_current_user)
 ):
     # Process file if present
     file_context = ""
@@ -72,7 +106,7 @@ async def chat_endpoint(
 
     # 1. Fetch or create session
     if session_id and session_id != "null":
-        session = await chat_collection.find_one({"_id": ObjectId(session_id)})
+        session = await chat_collection.find_one({"_id": ObjectId(session_id), "user_id": current_user["id"]})
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
     else:
@@ -80,6 +114,7 @@ async def chat_endpoint(
         title = message[:30] + "..." if len(message) > 30 else message
         new_session = {
             "title": title,
+            "user_id": current_user["id"],
             "messages": [],
             "created_at": datetime.utcnow(),
             "updated_at": datetime.utcnow()
@@ -129,9 +164,10 @@ async def edit_chat_endpoint(
     session_id: str = Form(...),
     message_index: int = Form(...),
     new_message: str = Form(...),
-    model: str = Form("llama3")
+    model: str = Form("llama3"),
+    current_user: dict = Depends(get_current_user)
 ):
-    session = await chat_collection.find_one({"_id": ObjectId(session_id)})
+    session = await chat_collection.find_one({"_id": ObjectId(session_id), "user_id": current_user["id"]})
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
     

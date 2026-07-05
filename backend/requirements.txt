@@ -3,3 +3,6 @@ uvicorn
 motor
 ollama
 pydantic
+passlib[bcrypt]
+PyJWT
+python-multipart
